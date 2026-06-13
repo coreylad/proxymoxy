@@ -1,0 +1,471 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="0.1.0"
+DEFAULT_ISO_DIR="/var/lib/vz/template/iso"
+ISO_DIR="${PROXMOXY_ISO_DIR:-$DEFAULT_ISO_DIR}"
+DRY_RUN=0
+FORCE=0
+PRINT_URL=0
+
+usage() {
+  cat <<'EOF'
+proxymoxy-osiso - download common OS installer ISOs into Proxmox's ISO directory
+
+Usage:
+  proxymoxy-osiso list
+  proxymoxy-osiso install <os-id|all> [options]
+  proxymoxy-osiso url <os-id>
+
+Options:
+  -d, --iso-dir DIR   Destination directory (default: /var/lib/vz/template/iso)
+  -f, --force         Re-download even when the target file already exists
+      --dry-run       Show what would be downloaded without writing files
+      --print-url     Print the resolved download URL before downloading
+  -h, --help          Show this help
+      --version       Show version
+
+Environment:
+  PROXMOXY_ISO_DIR    Override the default destination directory
+
+Examples:
+  proxymoxy-osiso list
+  sudo ./proxymoxy-osiso install ubuntu-2404-server
+  sudo ./proxymoxy-osiso install all --iso-dir /var/lib/vz/template/iso
+  ./proxymoxy-osiso url debian-stable-netinst
+EOF
+}
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+need_command() {
+  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+http_get() {
+  curl -fsSL --retry 3 --retry-delay 2 "$1"
+}
+
+absolute_url() {
+  local base="$1"
+  local href="$2"
+
+  case "$href" in
+    http://*|https://*) printf '%s\n' "$href" ;;
+    /*)
+      local origin
+      origin="$(printf '%s\n' "$base" | sed -E 's#^(https?://[^/]+).*#\1#')"
+      printf '%s%s\n' "$origin" "$href"
+      ;;
+    *)
+      printf '%s/%s\n' "${base%/}" "$href"
+      ;;
+  esac
+}
+
+latest_href() {
+  local page_url="$1"
+  local pattern="$2"
+
+  http_get "$page_url" |
+    { grep -Eo 'href="[^"]+"' || true; } |
+    sed -E 's/^href="([^"]+)"/\1/' |
+    { grep -E "$pattern" || true; } |
+    sort -V |
+    tail -n 1
+}
+
+latest_numbered_dir() {
+  local page_url="$1"
+
+  http_get "$page_url" |
+    { grep -Eo 'href="[0-9]+/?"' || true; } |
+    sed -E 's/^href="([0-9]+)\/?"/\1/' |
+    sort -n |
+    tail -n 1
+}
+
+latest_decimal_dir() {
+  local page_url="$1"
+
+  http_get "$page_url" |
+    { grep -Eo 'href="[0-9]+(\.[0-9]+)+/?"' || true; } |
+    sed -E 's/^href="([0-9.]+)\/?"/\1/' |
+    sort -V |
+    tail -n 1
+}
+
+latest_prefixed_version_dir() {
+  local page_url="$1"
+  local prefix="$2"
+
+  http_get "$page_url" |
+    { grep -Eo "href=\"${prefix}[0-9]+(\\.[0-9]+)+/?\"" || true; } |
+    sed -E "s/^href=\"(${prefix}[0-9.]+)\/?\"/\\1/" |
+    sort -V |
+    tail -n 1
+}
+
+catalog() {
+  cat <<'EOF'
+ubuntu-2404-server       Ubuntu Server 24.04 LTS amd64
+ubuntu-2204-server       Ubuntu Server 22.04 LTS amd64
+debian-stable-netinst    Debian stable netinst amd64
+debian-testing-netinst   Debian testing daily netinst amd64
+debian-sid-netinst       Debian Sid/unstable daily netinst amd64
+fedora-server            Fedora Server latest x86_64 DVD
+rocky-10-dvd             Rocky Linux 10 x86_64 DVD
+rocky-9-dvd              Rocky Linux 9 x86_64 DVD
+alma-10-dvd              AlmaLinux 10 x86_64 DVD
+alma-9-dvd               AlmaLinux 9 x86_64 DVD
+archlinux                Arch Linux latest x86_64 ISO
+alpine-standard          Alpine Linux standard latest x86_64 ISO
+freebsd-bootonly         FreeBSD latest amd64 bootonly ISO
+freebsd-disc1            FreeBSD latest amd64 disc1 ISO
+freebsd-dvd1             FreeBSD latest amd64 dvd1 ISO
+openbsd-install          OpenBSD latest amd64 install ISO
+openbsd-cd               OpenBSD latest amd64 cd ISO
+netbsd-amd64             NetBSD latest amd64 boot ISO
+dragonflybsd             DragonFly BSD latest x86_64 ISO
+opnsense-dvd             OPNsense latest amd64 DVD ISO
+openmediavault           OpenMediaVault latest install ISO
+truenas-scale            TrueNAS SCALE Electric Eel latest ISO
+systemrescue             SystemRescue latest x86_64 ISO
+clonezilla-stable        Clonezilla Live stable amd64 ISO
+windows-server-2025-eval Windows Server 2025 Evaluation x64 ISO (English US)
+windows-server-2022-eval Windows Server 2022 Evaluation x64 ISO (English US)
+windows-server-2019-eval Windows Server 2019 Evaluation x64 ISO (English US)
+windows-server-2016-eval Windows Server 2016 Evaluation x64 ISO (English US)
+windows-11-enterprise-eval Windows 11 Enterprise Evaluation x64 ISO (English US)
+windows-11-enterprise-ltsc-eval Windows 11 Enterprise LTSC Evaluation x64 ISO (English US)
+EOF
+}
+
+catalog_ids() {
+  catalog | awk '{print $1}'
+}
+
+is_known_id() {
+  local id="$1"
+  catalog_ids | grep -Fxq "$id"
+}
+
+resolve_url() {
+  local id="$1"
+  local base href release
+
+  case "$id" in
+    ubuntu-2404-server)
+      base="https://releases.ubuntu.com/24.04"
+      href="$(latest_href "$base/" 'ubuntu-24\.04(\.[0-9]+)?-live-server-amd64\.iso$')"
+      ;;
+    ubuntu-2204-server)
+      base="https://releases.ubuntu.com/22.04"
+      href="$(latest_href "$base/" 'ubuntu-22\.04(\.[0-9]+)?-live-server-amd64\.iso$')"
+      ;;
+    debian-stable-netinst)
+      base="https://cdimage.debian.org/debian-cd/current/amd64/iso-cd"
+      href="$(latest_href "$base/" 'debian-[0-9]+(\.[0-9]+)*-amd64-netinst\.iso$')"
+      ;;
+    debian-testing-netinst|debian-sid-netinst)
+      base="https://cdimage.debian.org/cdimage/daily-builds/daily/current/amd64/iso-cd"
+      href="$(latest_href "$base/" 'debian-testing-amd64-netinst\.iso$')"
+      ;;
+    fedora-server)
+      release="$(latest_numbered_dir "https://download.fedoraproject.org/pub/fedora/linux/releases/")"
+      base="https://download.fedoraproject.org/pub/fedora/linux/releases/${release}/Server/x86_64/iso"
+      href="$(latest_href "$base/" "Fedora-Server-dvd-x86_64-${release}-[0-9.]+\\.iso$")"
+      ;;
+    rocky-10-dvd)
+      base="https://download.rockylinux.org/pub/rocky/10/isos/x86_64"
+      href="$(latest_href "$base/" 'Rocky-10(-latest|\.[0-9]+)-x86_64-dvd1?\.iso$')"
+      ;;
+    rocky-9-dvd)
+      base="https://download.rockylinux.org/pub/rocky/9/isos/x86_64"
+      href="$(latest_href "$base/" 'Rocky-9(-latest|\.[0-9]+)-x86_64-dvd1?\.iso$')"
+      ;;
+    alma-10-dvd)
+      base="https://repo.almalinux.org/almalinux/10/isos/x86_64"
+      href="$(latest_href "$base/" 'AlmaLinux-10(-latest|\.[0-9]+)-x86_64-dvd1?\.iso$')"
+      ;;
+    alma-9-dvd)
+      base="https://repo.almalinux.org/almalinux/9/isos/x86_64"
+      href="$(latest_href "$base/" 'AlmaLinux-9(-latest|\.[0-9]+)-x86_64-dvd1?\.iso$')"
+      ;;
+    archlinux)
+      base="https://geo.mirror.pkgbuild.com/iso/latest"
+      href="$(latest_href "$base/" 'archlinux-[0-9.]+-x86_64\.iso$')"
+      ;;
+    alpine-standard)
+      base="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64"
+      href="$(latest_href "$base/" 'alpine-standard-[0-9.]+-x86_64\.iso$')"
+      ;;
+    freebsd-bootonly)
+      release="$(latest_decimal_dir "https://download.freebsd.org/releases/amd64/amd64/ISO-IMAGES/")"
+      base="https://download.freebsd.org/releases/amd64/amd64/ISO-IMAGES/${release}"
+      href="$(latest_href "$base/" "FreeBSD-${release}-RELEASE-amd64-bootonly\\.iso$")"
+      ;;
+    freebsd-disc1)
+      release="$(latest_decimal_dir "https://download.freebsd.org/releases/amd64/amd64/ISO-IMAGES/")"
+      base="https://download.freebsd.org/releases/amd64/amd64/ISO-IMAGES/${release}"
+      href="$(latest_href "$base/" "FreeBSD-${release}-RELEASE-amd64-disc1\\.iso$")"
+      ;;
+    freebsd-dvd1)
+      release="$(latest_decimal_dir "https://download.freebsd.org/releases/amd64/amd64/ISO-IMAGES/")"
+      base="https://download.freebsd.org/releases/amd64/amd64/ISO-IMAGES/${release}"
+      href="$(latest_href "$base/" "FreeBSD-${release}-RELEASE-amd64-dvd1\\.iso$")"
+      ;;
+    openbsd-install)
+      release="$(latest_decimal_dir "https://cdn.openbsd.org/pub/OpenBSD/")"
+      base="https://cdn.openbsd.org/pub/OpenBSD/${release}/amd64"
+      href="install${release/./}.iso"
+      ;;
+    openbsd-cd)
+      release="$(latest_decimal_dir "https://cdn.openbsd.org/pub/OpenBSD/")"
+      base="https://cdn.openbsd.org/pub/OpenBSD/${release}/amd64"
+      href="cd${release/./}.iso"
+      ;;
+    netbsd-amd64)
+      release="$(latest_prefixed_version_dir "https://cdn.netbsd.org/pub/NetBSD/" "NetBSD-")"
+      base="https://cdn.netbsd.org/pub/NetBSD/${release}/amd64/installation/cdrom"
+      href="boot.iso"
+      ;;
+    dragonflybsd)
+      base="https://mirror-master.dragonflybsd.org/iso-images"
+      href="$(latest_href "$base/" 'dfly-x86_64-[0-9.]+_REL\.iso$')"
+      ;;
+    opnsense-dvd)
+      base="https://pkg.opnsense.org/releases/mirror"
+      href="$(latest_href "$base/" 'OPNsense-[0-9.]+-dvd-amd64\.iso\.bz2$')"
+      ;;
+    openmediavault)
+      printf '%s\n' "https://sourceforge.net/projects/openmediavault/files/latest/download"
+      return
+      ;;
+    truenas-scale)
+      release="$(latest_decimal_dir "https://download.sys.truenas.net/TrueNAS-SCALE-ElectricEel/")"
+      base="https://download.sys.truenas.net/TrueNAS-SCALE-ElectricEel/${release}"
+      href="TrueNAS-SCALE-${release}.iso"
+      ;;
+    systemrescue)
+      printf '%s\n' "https://sourceforge.net/projects/systemrescuecd/files/sysresccd-x86/latest/download"
+      return
+      ;;
+    clonezilla-stable)
+      printf '%s\n' "https://sourceforge.net/projects/clonezilla/files/clonezilla_live_stable/latest/download"
+      return
+      ;;
+    windows-server-2025-eval)
+      printf '%s\n' "https://go.microsoft.com/fwlink/?clcid=0x409&country=US&culture=en-us&linkid=2345730"
+      return
+      ;;
+    windows-server-2022-eval)
+      printf '%s\n' "https://go.microsoft.com/fwlink/p/?LinkID=2195280&clcid=0x409&country=US&culture=en-us"
+      return
+      ;;
+    windows-server-2019-eval)
+      printf '%s\n' "https://go.microsoft.com/fwlink/p/?LinkID=2195167&clcid=0x409&country=US&culture=en-us"
+      return
+      ;;
+    windows-server-2016-eval)
+      printf '%s\n' "https://go.microsoft.com/fwlink/p/?LinkID=2195174&clcid=0x409&country=US&culture=en-us"
+      return
+      ;;
+    windows-11-enterprise-eval)
+      printf '%s\n' "https://go.microsoft.com/fwlink/?clcid=0x409&country=US&culture=en-us&linkid=2334167"
+      return
+      ;;
+    windows-11-enterprise-ltsc-eval)
+      printf '%s\n' "https://go.microsoft.com/fwlink/?clcid=0x409&country=US&culture=en-us&linkid=2289029"
+      return
+      ;;
+    *)
+      die "unknown OS id: $id"
+      ;;
+  esac
+
+  [[ -n "${href:-}" ]] || die "could not resolve ISO URL for $id"
+  absolute_url "$base" "$href"
+}
+
+filename_from_url() {
+  local url="$1"
+  local name
+  name="${url##*/}"
+  name="${name%%\?*}"
+  [[ -n "$name" && "$name" == *.iso ]] || die "resolved URL does not look like an ISO: $url"
+  printf '%s\n' "$name"
+}
+
+filename_for_id() {
+  local id="$1"
+  local url="$2"
+
+  case "$id" in
+    debian-sid-netinst) printf '%s\n' "debian-sid-daily-amd64-netinst.iso" ;;
+    netbsd-amd64) printf '%s\n' "netbsd-amd64-boot.iso" ;;
+    opnsense-dvd) printf '%s\n' "opnsense-dvd-amd64.iso" ;;
+    openmediavault) printf '%s\n' "openmediavault-latest-amd64.iso" ;;
+    systemrescue) printf '%s\n' "systemrescue-latest-x86_64.iso" ;;
+    clonezilla-stable) printf '%s\n' "clonezilla-live-stable-amd64.iso" ;;
+    windows-server-2025-eval) printf '%s\n' "windows-server-2025-eval-en-us-x64.iso" ;;
+    windows-server-2022-eval) printf '%s\n' "windows-server-2022-eval-en-us-x64.iso" ;;
+    windows-server-2019-eval) printf '%s\n' "windows-server-2019-eval-en-us-x64.iso" ;;
+    windows-server-2016-eval) printf '%s\n' "windows-server-2016-eval-en-us-x64.iso" ;;
+    windows-11-enterprise-eval) printf '%s\n' "windows-11-enterprise-eval-en-us-x64.iso" ;;
+    windows-11-enterprise-ltsc-eval) printf '%s\n' "windows-11-enterprise-ltsc-eval-en-us-x64.iso" ;;
+    *) filename_from_url "$url" ;;
+  esac
+}
+
+ensure_destination() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    return
+  fi
+
+  if [[ ! -d "$ISO_DIR" ]]; then
+    mkdir -p "$ISO_DIR"
+  fi
+
+  [[ -w "$ISO_DIR" ]] || die "destination is not writable: $ISO_DIR (try sudo or --iso-dir)"
+}
+
+download_iso() {
+  local id="$1"
+  local url name target partial compressed_partial uncompressed_partial
+
+  is_known_id "$id" || die "unknown OS id: $id (run 'proxymoxy-osiso list')"
+  url="$(resolve_url "$id")"
+  name="$(filename_for_id "$id" "$url")"
+  target="${ISO_DIR%/}/$name"
+  partial="${target}.partial"
+  compressed_partial="${target}.bz2.partial"
+  uncompressed_partial="${target}.uncompressed.partial"
+
+  if [[ "$PRINT_URL" -eq 1 ]]; then
+    printf '%s\n' "$url"
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf 'would download %s -> %s\n' "$url" "$target"
+    return
+  fi
+
+  ensure_destination
+
+  if [[ -f "$target" && "$FORCE" -eq 0 ]]; then
+    printf 'exists: %s\n' "$target"
+    return
+  fi
+
+  printf 'downloading %s\n' "$url"
+  printf 'target: %s\n' "$target"
+  if [[ "$url" == *.bz2 ]]; then
+    need_command bzip2
+    curl -fL --retry 3 --continue-at - --output "$compressed_partial" "$url"
+    bzip2 -dc "$compressed_partial" > "$uncompressed_partial"
+    mv -f "$uncompressed_partial" "$target"
+    rm -f "$compressed_partial"
+  else
+    curl -fL --retry 3 --continue-at - --output "$partial" "$url"
+    mv -f "$partial" "$target"
+  fi
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target"
+  fi
+}
+
+parse_options() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -d|--iso-dir)
+        [[ $# -ge 2 ]] || die "$1 requires a directory"
+        ISO_DIR="$2"
+        shift 2
+        ;;
+      -f|--force)
+        FORCE=1
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      --print-url)
+        PRINT_URL=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --version)
+        printf '%s\n' "$VERSION"
+        exit 0
+        ;;
+      *)
+        die "unknown option: $1"
+        ;;
+    esac
+  done
+}
+
+main() {
+  [[ $# -gt 0 ]] || {
+    usage
+    exit 1
+  }
+
+  need_command curl
+  need_command grep
+  need_command sed
+  need_command sort
+  need_command awk
+
+  local command="$1"
+  shift
+
+  case "$command" in
+    list)
+      parse_options "$@"
+      catalog
+      ;;
+    url)
+      [[ $# -ge 1 ]] || die "url requires an OS id"
+      local id="$1"
+      shift
+      parse_options "$@"
+      is_known_id "$id" || die "unknown OS id: $id (run 'proxymoxy-osiso list')"
+      resolve_url "$id"
+      ;;
+    install)
+      [[ $# -ge 1 ]] || die "install requires an OS id or 'all'"
+      local id="$1"
+      shift
+      parse_options "$@"
+
+      if [[ "$id" == "all" ]]; then
+        while IFS= read -r os_id; do
+          download_iso "$os_id"
+        done < <(catalog_ids)
+      else
+        download_iso "$id"
+      fi
+      ;;
+    -h|--help)
+      usage
+      ;;
+    --version)
+      printf '%s\n' "$VERSION"
+      ;;
+    *)
+      die "unknown command: $command"
+      ;;
+  esac
+}
+
+main "$@"
