@@ -70,7 +70,7 @@ latest_href() {
   local page_url="$1"
   local pattern="$2"
 
-  http_get "$page_url" |
+  { http_get "$page_url" || true; } |
     { grep -Eo 'href="[^"]+"' || true; } |
     sed -E 's/^href="([^"]+)"/\1/' |
     { grep -E "$pattern" || true; } |
@@ -81,7 +81,7 @@ latest_href() {
 latest_numbered_dir() {
   local page_url="$1"
 
-  http_get "$page_url" |
+  { http_get "$page_url" || true; } |
     { grep -Eo 'href="[0-9]+/?"' || true; } |
     sed -E 's/^href="([0-9]+)\/?"/\1/' |
     sort -n |
@@ -91,7 +91,7 @@ latest_numbered_dir() {
 latest_decimal_dir() {
   local page_url="$1"
 
-  http_get "$page_url" |
+  { http_get "$page_url" || true; } |
     { grep -Eo 'href="[0-9]+(\.[0-9]+)+/?"' || true; } |
     sed -E 's/^href="([0-9.]+)\/?"/\1/' |
     sort -V |
@@ -102,11 +102,32 @@ latest_prefixed_version_dir() {
   local page_url="$1"
   local prefix="$2"
 
-  http_get "$page_url" |
+  { http_get "$page_url" || true; } |
     { grep -Eo "href=\"${prefix}[0-9]+(\\.[0-9]+)+/?\"" || true; } |
     sed -E "s/^href=\"(${prefix}[0-9.]+)\/?\"/\\1/" |
     sort -V |
     tail -n 1
+}
+
+latest_fedora_server_iso() {
+  local releases_url="https://dl.fedoraproject.org/pub/fedora/linux/releases"
+  local release base href
+
+  while IFS= read -r release; do
+    base="${releases_url}/${release}/Server/x86_64/iso"
+    href="$(latest_href "$base/" "Fedora-Server-dvd-x86_64-${release}-[0-9.]+\\.iso$")"
+    if [[ -n "$href" ]]; then
+      absolute_url "$base" "$href"
+      return
+    fi
+  done < <(
+    { http_get "${releases_url}/" || true; } |
+      { grep -Eo 'href="[0-9]+/?"' || true; } |
+      sed -E 's/^href="([0-9]+)\/?"/\1/' |
+      sort -nr
+  )
+
+  die "could not resolve ISO URL for fedora-server"
 }
 
 catalog() {
@@ -175,9 +196,8 @@ resolve_url() {
       href="$(latest_href "$base/" 'debian-testing-amd64-netinst\.iso$')"
       ;;
     fedora-server)
-      release="$(latest_numbered_dir "https://download.fedoraproject.org/pub/fedora/linux/releases/")"
-      base="https://download.fedoraproject.org/pub/fedora/linux/releases/${release}/Server/x86_64/iso"
-      href="$(latest_href "$base/" "Fedora-Server-dvd-x86_64-${release}-[0-9.]+\\.iso$")"
+      latest_fedora_server_iso
+      return
       ;;
     rocky-10-dvd)
       base="https://download.rockylinux.org/pub/rocky/10/isos/x86_64"
@@ -321,6 +341,49 @@ filename_for_id() {
   esac
 }
 
+existing_iso_for_id() {
+  local id="$1"
+  local pattern
+
+  [[ -d "$ISO_DIR" ]] || return 1
+
+  case "$id" in
+    ubuntu-2404-server) pattern="ubuntu-24.04*-live-server-amd64.iso" ;;
+    ubuntu-2204-server) pattern="ubuntu-22.04*-live-server-amd64.iso" ;;
+    debian-stable-netinst) pattern="debian-*-amd64-netinst.iso" ;;
+    debian-testing-netinst) pattern="debian-testing-amd64-netinst.iso" ;;
+    debian-sid-netinst) pattern="debian-sid-daily-amd64-netinst.iso" ;;
+    fedora-server) pattern="Fedora-Server-dvd-x86_64-*.iso" ;;
+    rocky-10-dvd) pattern="Rocky-10*-x86_64-dvd*.iso" ;;
+    rocky-9-dvd) pattern="Rocky-9*-x86_64-dvd*.iso" ;;
+    alma-10-dvd) pattern="AlmaLinux-10*-x86_64-dvd*.iso" ;;
+    alma-9-dvd) pattern="AlmaLinux-9*-x86_64-dvd*.iso" ;;
+    archlinux) pattern="archlinux-*-x86_64.iso" ;;
+    alpine-standard) pattern="alpine-standard-*-x86_64.iso" ;;
+    freebsd-bootonly) pattern="FreeBSD-*-RELEASE-amd64-bootonly.iso" ;;
+    freebsd-disc1) pattern="FreeBSD-*-RELEASE-amd64-disc1.iso" ;;
+    freebsd-dvd1) pattern="FreeBSD-*-RELEASE-amd64-dvd1.iso" ;;
+    openbsd-install) pattern="install*.iso" ;;
+    openbsd-cd) pattern="cd*.iso" ;;
+    netbsd-amd64) pattern="netbsd-amd64-boot.iso" ;;
+    dragonflybsd) pattern="dfly-x86_64-*_REL.iso" ;;
+    opnsense-dvd) pattern="opnsense-dvd-amd64.iso" ;;
+    openmediavault) pattern="openmediavault-latest-amd64.iso" ;;
+    truenas-scale) pattern="TrueNAS-SCALE-*.iso" ;;
+    systemrescue) pattern="systemrescue-latest-x86_64.iso" ;;
+    clonezilla-stable) pattern="clonezilla-live-stable-amd64.iso" ;;
+    windows-server-2025-eval) pattern="windows-server-2025-eval-en-us-x64.iso" ;;
+    windows-server-2022-eval) pattern="windows-server-2022-eval-en-us-x64.iso" ;;
+    windows-server-2019-eval) pattern="windows-server-2019-eval-en-us-x64.iso" ;;
+    windows-server-2016-eval) pattern="windows-server-2016-eval-en-us-x64.iso" ;;
+    windows-11-enterprise-eval) pattern="windows-11-enterprise-eval-en-us-x64.iso" ;;
+    windows-11-enterprise-ltsc-eval) pattern="windows-11-enterprise-ltsc-eval-en-us-x64.iso" ;;
+    *) return 1 ;;
+  esac
+
+  compgen -G "${ISO_DIR%/}/${pattern}" | sort -V | tail -n 1
+}
+
 ensure_destination() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     return
@@ -335,9 +398,18 @@ ensure_destination() {
 
 download_iso() {
   local id="$1"
-  local url name target partial compressed_partial uncompressed_partial
+  local url name target partial compressed_partial uncompressed_partial existing
 
   is_known_id "$id" || die "unknown OS id: $id (run 'proxymoxy-osiso list')"
+
+  if [[ "$FORCE" -eq 0 ]]; then
+    existing="$(existing_iso_for_id "$id" || true)"
+    if [[ -n "$existing" ]]; then
+      printf 'exists: %s\n' "$existing"
+      return
+    fi
+  fi
+
   url="$(resolve_url "$id")"
   name="$(filename_for_id "$id" "$url")"
   target="${ISO_DIR%/}/$name"

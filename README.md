@@ -86,6 +86,8 @@ windows-11-enterprise-ltsc-eval Windows 11 Enterprise LTSC Evaluation x64 ISO (E
 
 The tool resolves current filenames from official project download indexes at runtime, then downloads the selected ISO with `curl`. Downloads are written to a `.partial` file first and moved into place only after `curl` finishes.
 
+If a matching ISO already exists in the destination directory, `proxymoxy-osiso install <id>` skips it without contacting the upstream mirror. Use `--force` when you explicitly want to re-download.
+
 Debian Sid does not publish a regular named release ISO. The `debian-sid-netinst` entry uses Debian's daily installer media and saves it as `debian-sid-daily-amd64-netinst.iso`; after install, configure APT to track `unstable`/`sid`.
 
 Some BSD/appliance projects publish compressed installer images. The tool automatically decompresses `.iso.bz2` downloads, such as OPNsense, before placing the final `.iso` in Proxmox storage.
